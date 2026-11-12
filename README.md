@@ -45,6 +45,7 @@ Crie um software com `POST /v1/clientes`, body `{ "id": "sistema-like", "nome": 
 - `POST /v1/whatsapp/reconectar`
 - `POST /v1/whatsapp/desconectar`
 - `POST /v1/whatsapp/enviar`
+- `GET /v1/whatsapp/midia/:mensagemId`
 
 usando `X-API-Key: <token-do-software>`. A sessão é isolada em disco por cliente e o token não escolhe uma linha pela URL: ele só pode operar a própria conexão. Por padrão são permitidas até 10 conexões Chromium simultâneas; ajuste `WHATSAPP_MAX_CLIENTES` no `.env` conforme a memória disponível.
 
@@ -83,6 +84,13 @@ Cada entrega é um `POST` JSON:
 Headers: `X-Webhook-Id`, `X-Webhook-Evento`, `X-Webhook-Timestamp` (segundos Unix) e `X-Webhook-Assinatura: sha256=<hex>`, onde o hex é o HMAC-SHA256 de `"<timestamp>.<corpo bruto>"` com o `segredo`. O receptor deve recalcular a assinatura sobre o corpo bruto, comparar em tempo constante e recusar timestamps antigos (ex.: mais de 5 minutos).
 
 Responda `2xx` para confirmar. Em erro de rede, timeout (5 s), `408`, `429` ou `5xx`, a entrega é repetida após 2 s, 10 s e 30 s; outros `4xx` não são repetidos. Os reenvios ficam em memória — um reinício do serviço no meio deles perde o evento. O conteúdo das mensagens nunca vai para o log, só o resultado da entrega.
+
+## Download de mídia
+
+O webhook traz só metadados (`tem_midia`, `tipo`, `legenda`, `mensagem_id`). Para baixar o arquivo: `GET /v1/whatsapp/midia/:mensagemId` com `X-API-Key: <token-do-software>`, usando o `mensagem_id` recebido (formato serializado, ex.: `false_5511999999999@c.us_3EB0...`, máx. 200 caracteres; só conversa individual ou grupo).
+
+- `200` — `{ mensagem_id, mimetype, filename | null, tamanho (bytes), data (base64) }`
+- `400` id inválido · `401` chave inválida · `404` mensagem inexistente ou sem mídia · `413` mídia acima de 16 MB · `503` WhatsApp não conectado · `504` download acima de 30 s
 
 ## Testes
 

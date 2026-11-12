@@ -25,6 +25,7 @@ O administrador opera o serviço remotamente em uma VPS, acompanhando QR codes, 
 ## Capabilities and Constraints
 
 - API Node.js com whatsapp-web.js e uma sessão Chromium por conexão.
+- Download de mídia de mensagens recebidas por `GET /v1/whatsapp/midia/:mensagemId` (JSON com base64, limite de 16 MB, timeout de 30 s), restrito à sessão do token.
 - Integrações multi-cliente isoladas por token e por diretório de sessão.
 - Painel deve ter ativação no primeiro acesso, seguida de autenticação por usuário e senha.
 - Após ativado, o endpoint de criação do primeiro usuário deve ficar inacessível.
