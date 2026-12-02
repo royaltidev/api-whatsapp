@@ -47,6 +47,7 @@ Crie um software com `POST /v1/clientes`, body `{ "id": "sistema-like", "nome": 
 - `POST /v1/whatsapp/enviar`
 - `GET /v1/whatsapp/midia/:mensagemId`
 - `GET /v1/whatsapp/mensagens`
+- `GET /v1/whatsapp/contatos/:telefone/historico`
 
 usando `X-API-Key: <token-do-software>`. A sessão é isolada em disco por cliente e o token não escolhe uma linha pela URL: ele só pode operar a própria conexão. Por padrão são permitidas até 10 conexões Chromium simultâneas; ajuste `WHATSAPP_MAX_CLIENTES` no `.env` conforme a memória disponível.
 
@@ -117,6 +118,15 @@ O webhook traz só metadados (`tem_midia`, `tipo`, `legenda`, `mensagem_id`). Pa
 
 - `200` — `{ mensagem_id, mimetype, filename | null, tamanho (bytes), data (base64) }`
 - `400` id inválido · `401` chave inválida · `404` mensagem inexistente ou sem mídia · `413` mídia acima de 16 MB · `503` WhatsApp não conectado · `504` download acima de 30 s
+
+## Histórico do contato (`GET /v1/whatsapp/contatos/:telefone/historico`)
+
+Diz se o contato já escreveu para o número conectado, sem devolver texto de mensagens. `X-API-Key: <token-do-software>`; `:telefone` com 10 a 13 dígitos (sem DDI, o `55` é acrescentado).
+
+- `200` — `{ conhecido: boolean, ultima_recebida_em: string | null }` (ISO 8601 UTC). `conhecido` é `true` quando há ao menos uma mensagem recebida que não seja de sistema entre as últimas 50 recebidas da conversa. Número fora do WhatsApp ou sem conversa: `conhecido: false`, `ultima_recebida_em: null`.
+- `400` telefone inválido · `401` chave inválida · `409` WhatsApp não conectado · `504` consulta acima de 15 s
+
+A consulta é auditada como `historico_consultado`, sem o telefone.
 
 ## Testes
 

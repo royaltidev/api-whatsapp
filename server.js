@@ -396,6 +396,14 @@ app.get('/v1/whatsapp/midia/:mensagemId', autenticarCliente, async (req, res) =>
   } catch (erro) { responderErro(res, erro, 'Erro ao baixar mídia'); }
 });
 
+app.get('/v1/whatsapp/contatos/:telefone/historico', autenticarCliente, async (req, res) => {
+  try {
+    const conexao = await obterConexaoCliente(req.cliente);
+    const historico = await conexao.consultarHistorico(req.params.telefone);
+    auditar(req.cliente, 'historico_consultado'); res.json(historico);
+  } catch (erro) { responderErro(res, erro, 'Erro ao consultar o histórico'); }
+});
+
 // Webhook do próprio cliente. O segredo de assinatura é gerado aqui e
 // devolvido uma única vez; cada PUT gera um segredo novo. Diferente do token,
 // ele fica guardado em claro (arquivo 0600), porque é necessário para assinar.
