@@ -5,7 +5,9 @@ const path = require('path');
 const express = require('express');
 const nodemailer = require('nodemailer');
 const { criarConexaoWhatsapp } = require('./lib/whatsapp');
-const { validarUrlWebhook, entregarWebhook } = require('./lib/webhook');
+const { validarUrlWebhook, entregarWebhook, tentarEntrega } = require('./lib/webhook');
+const { criarFilaWebhooks } = require('./lib/fila-webhooks');
+const { criarRegistroEnvios, processarEnvio } = require('./lib/envios');
 
 // whatsapp-web.js/Puppeteer pode rejeitar uma operação interna durante uma
 // navegação do WhatsApp Web. Registre a falha sem derrubar todas as demais
@@ -72,6 +74,8 @@ async function obterConexaoCliente(cliente) {
   const conexao = criarConexaoWhatsapp(`cliente-${cliente.id}`, path.join(CLIENTES_DIR, cliente.id, 'whatsapp-session'), {
     aoReceberMensagem: (dados) => notificarMensagemRecebida(cliente.id, dados),
     entregarTodas: ENTREGAR_TODAS,
+    aoMudarAck: (dados) => emitirEventoExtra(cliente.id, 'mensagem_ack', dados),
+    aoMudarConexao: (dados) => emitirEventoExtra(cliente.id, 'conexao', dados),
   });
   conexoesClientes.set(cliente.id, conexao);
   const inicio = enfileirarInicializacao(() => conexao.iniciar()).then(() => conexao).catch((erro) => { conexoesClientes.delete(cliente.id); throw erro; }).finally(() => inicializacoes.delete(cliente.id));
@@ -84,9 +88,51 @@ async function obterConexaoCliente(cliente) {
 function notificarMensagemRecebida(clienteId, dados) {
   const cliente = clientes.find((item) => item.id === clienteId);
   if (!cliente?.webhook_url || !cliente.webhook_segredo) return;
+  if (cliente.eventos_extra) return emitirEventoExtra(clienteId, 'mensagem_recebida', dados);
   entregarWebhook({ url: cliente.webhook_url, segredo: cliente.webhook_segredo }, 'mensagem_recebida', dados, { permitirLocal: WEBHOOK_PERMITIR_LOCAL })
     .then((resultado) => auditar(cliente, resultado.ok ? 'webhook_entregue' : `webhook_falhou: ${resultado.erro}`));
 }
+// Clientes com eventos_extra recebem tudo pela fila persistente (ordem, reenvio
+// por até 72 h, retomada no boot). Os demais seguem no reenvio em memória.
+const filasWebhook = new Map();
+const registrosEnvio = new Map();
+function filaDoCliente(clienteId) {
+  let fila = filasWebhook.get(clienteId);
+  if (!fila) {
+    fila = criarFilaWebhooks({
+      arquivo: path.join(CLIENTES_DIR, clienteId, 'webhook-fila.json'),
+      tentar: (item) => tentarEntregaFila(clienteId, item),
+    });
+    filasWebhook.set(clienteId, fila);
+  }
+  return fila;
+}
+function registroDoCliente(clienteId) {
+  let registro = registrosEnvio.get(clienteId);
+  if (!registro) {
+    registro = criarRegistroEnvios({ arquivo: path.join(CLIENTES_DIR, clienteId, 'envios.json') });
+    registrosEnvio.set(clienteId, registro);
+  }
+  return registro;
+}
+function descartarEstadoCliente(clienteId) {
+  filasWebhook.get(clienteId)?.encerrar(); filasWebhook.delete(clienteId);
+  registrosEnvio.get(clienteId)?.encerrar(); registrosEnvio.delete(clienteId);
+}
+async function tentarEntregaFila(clienteId, item) {
+  const cliente = clientes.find((c) => c.id === clienteId);
+  if (!cliente?.webhook_url || !cliente.webhook_segredo) return { ok: false, definitivo: true, erro: 'Webhook removido' };
+  const resultado = await tentarEntrega({ url: cliente.webhook_url, segredo: cliente.webhook_segredo }, { id: item.id, evento: item.evento, dados: item.dados }, { permitirLocal: WEBHOOK_PERMITIR_LOCAL });
+  auditar(cliente, resultado.ok ? 'webhook_entregue' : `webhook_falhou: ${resultado.erro}`);
+  return resultado;
+}
+function emitirEventoExtra(clienteId, evento, dados) {
+  const cliente = clientes.find((item) => item.id === clienteId);
+  if (!cliente?.eventos_extra || !cliente.webhook_url || !cliente.webhook_segredo) return;
+  try { filaDoCliente(clienteId).enfileirar(evento, dados); }
+  catch (erro) { console.error(`Falha ao enfileirar ${evento}: ${erro.message}`); }
+}
+
 function autenticarAdmin(req, res, next) {
   if (!compararSegredo(req.header('X-Admin-API-Key') || '', CHAVE_ADMIN)) return res.status(401).json({ erro: 'Chave administrativa inválida' });
   next();
@@ -266,7 +312,7 @@ app.delete('/admin/api/clientes/:id', exigirPainel, async (req, res) => {
   if (indice === -1) return res.status(404).json({ erro: 'Integração não encontrada.' });
   const [cliente] = clientes.splice(indice, 1);
   try { await conexoesClientes.get(cliente.id)?.desconectar(); } catch (erro) { console.error(erro.message); }
-  conexoesClientes.delete(cliente.id); inicializacoes.delete(cliente.id);
+  conexoesClientes.delete(cliente.id); inicializacoes.delete(cliente.id); descartarEstadoCliente(cliente.id);
   fs.rmSync(path.join(CLIENTES_DIR, cliente.id), { recursive: true, force: true }); salvarClientes(); auditar(cliente, 'cliente_revogado_painel');
   res.json({ ok: true });
 });
@@ -299,7 +345,7 @@ app.delete('/v1/clientes/:id', autenticarAdmin, async (req, res) => {
   if (indice === -1) return res.status(404).json({ erro: 'Cliente não encontrado.' });
   const [cliente] = clientes.splice(indice, 1);
   try { await conexoesClientes.get(cliente.id)?.desconectar(); } catch (erro) { console.error(erro.message); }
-  conexoesClientes.delete(cliente.id); inicializacoes.delete(cliente.id);
+  conexoesClientes.delete(cliente.id); inicializacoes.delete(cliente.id); descartarEstadoCliente(cliente.id);
   fs.rmSync(path.join(CLIENTES_DIR, cliente.id), { recursive: true, force: true });
   salvarClientes(); auditar(cliente, 'cliente_revogado'); res.json({ ok: true });
 });
@@ -319,13 +365,27 @@ app.post('/v1/whatsapp/desconectar', autenticarCliente, async (req, res) => {
   catch (erro) { responderErro(res, erro, 'Erro ao desconectar'); }
 });
 app.post('/v1/whatsapp/enviar', autenticarCliente, async (req, res) => {
-  const { telefone, texto, imagemBase64, imagemMime, imagemNome } = req.body || {};
-  if (!telefone || !texto) return res.status(400).json({ erro: 'Informe telefone e texto' });
+  try {
+    const resultado = await processarEnvio({
+      body: req.body,
+      registro: req.body?.referencia ? registroDoCliente(req.cliente.id) : null,
+      obterConexao: () => obterConexaoCliente(req.cliente),
+    });
+    if (resultado.auditoria) auditar(req.cliente, resultado.auditoria);
+    res.status(resultado.status).json(resultado.corpo);
+  } catch (erro) { responderErro(res, erro, 'Erro ao enviar mensagem'); }
+});
+
+// Recuperação por data: mensagens (payload v2) das conversas com atividade desde `desde`.
+app.get('/v1/whatsapp/mensagens', autenticarCliente, async (req, res) => {
+  const { desde, limite = '200' } = req.query;
+  if (typeof desde !== 'string' || !/^\d{1,12}$/.test(desde)) return res.status(400).json({ erro: 'Informe desde (segundos Unix).' });
+  if (typeof limite !== 'string' || !/^\d{1,4}$/.test(limite) || Number(limite) < 1 || Number(limite) > 200) return res.status(400).json({ erro: 'limite deve ficar entre 1 e 200.' });
   try {
     const conexao = await obterConexaoCliente(req.cliente);
-    const imagem = imagemBase64 ? { base64: imagemBase64, mimetype: imagemMime, nome: imagemNome } : undefined;
-    await conexao.enviarMensagem(telefone, texto, imagem); auditar(req.cliente, 'mensagem_enviada'); res.json({ ok: true });
-  } catch (erro) { responderErro(res, erro, 'Erro ao enviar mensagem'); }
+    const mensagens = await conexao.listarMensagens(Number(desde), Number(limite));
+    auditar(req.cliente, 'mensagens_listadas'); res.json({ mensagens });
+  } catch (erro) { responderErro(res, erro, 'Erro ao listar mensagens'); }
 });
 
 app.get('/v1/whatsapp/midia/:mensagemId', autenticarCliente, async (req, res) => {
@@ -340,20 +400,31 @@ app.get('/v1/whatsapp/midia/:mensagemId', autenticarCliente, async (req, res) =>
 // devolvido uma única vez; cada PUT gera um segredo novo. Diferente do token,
 // ele fica guardado em claro (arquivo 0600), porque é necessário para assinar.
 app.get('/v1/whatsapp/webhook', autenticarCliente, (req, res) => {
-  res.json({ configurado: Boolean(req.cliente.webhook_url), url: req.cliente.webhook_url || null });
+  res.json({ configurado: Boolean(req.cliente.webhook_url), url: req.cliente.webhook_url || null, eventos_extra: Boolean(req.cliente.eventos_extra) });
 });
 app.put('/v1/whatsapp/webhook', autenticarCliente, (req, res) => {
   try {
     const url = validarUrlWebhook(req.body?.url, { permitirLocal: WEBHOOK_PERMITIR_LOCAL });
+    const extra = req.body?.eventos_extra;
+    if (extra !== undefined && typeof extra !== 'boolean') {
+      const erro = new Error('eventos_extra deve ser verdadeiro ou falso.'); erro.statusCode = 400; throw erro;
+    }
     const segredo = crypto.randomBytes(32).toString('hex');
     req.cliente.webhook_url = url; req.cliente.webhook_segredo = segredo;
+    if (extra === true) req.cliente.eventos_extra = true;
+    else if (extra === false) delete req.cliente.eventos_extra;
     salvarClientes(); auditar(req.cliente, 'webhook_configurado');
-    res.json({ configurado: true, url, segredo });
+    if (req.cliente.eventos_extra) filaDoCliente(req.cliente.id);
+    res.json({ configurado: true, url, segredo, eventos_extra: Boolean(req.cliente.eventos_extra) });
   } catch (erro) { responderErro(res, erro, 'Erro ao configurar webhook'); }
 });
 app.delete('/v1/whatsapp/webhook', autenticarCliente, (req, res) => {
-  delete req.cliente.webhook_url; delete req.cliente.webhook_segredo;
+  if (req.cliente.eventos_extra) filaDoCliente(req.cliente.id).limpar();
+  delete req.cliente.webhook_url; delete req.cliente.webhook_segredo; delete req.cliente.eventos_extra;
   salvarClientes(); auditar(req.cliente, 'webhook_removido'); res.json({ ok: true });
 });
+
+// Entregas pendentes de uma execução anterior continuam de onde pararam.
+clientes.filter((cliente) => cliente.eventos_extra && cliente.webhook_url).forEach((cliente) => filaDoCliente(cliente.id).retomar());
 
 app.listen(PORT, '127.0.0.1', () => console.log(`Serviço WhatsApp rodando em http://127.0.0.1:${PORT}`));

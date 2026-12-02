@@ -46,10 +46,26 @@ Crie um software com `POST /v1/clientes`, body `{ "id": "sistema-like", "nome": 
 - `POST /v1/whatsapp/desconectar`
 - `POST /v1/whatsapp/enviar`
 - `GET /v1/whatsapp/midia/:mensagemId`
+- `GET /v1/whatsapp/mensagens`
 
 usando `X-API-Key: <token-do-software>`. A sessão é isolada em disco por cliente e o token não escolhe uma linha pela URL: ele só pode operar a própria conexão. Por padrão são permitidas até 10 conexões Chromium simultâneas; ajuste `WHATSAPP_MAX_CLIENTES` no `.env` conforme a memória disponível.
 
 As rotas antigas `/:linha/*` continuam disponíveis para as sessões existentes, mas agora exigem `X-Admin-API-Key`; novas integrações devem usar `/v1/whatsapp`.
+
+## Envio (`POST /v1/whatsapp/enviar`)
+
+Body legado: `{ telefone, texto, imagemBase64?, imagemMime?, imagemNome? }` (texto obrigatório). Resposta: `{ ok: true, mensagem_id, em }`; `mensagem_id` e `em` (ISO 8601 UTC) são acréscimos, quem lia só `ok` segue funcionando.
+
+Campos opcionais (todos novos; sem eles o comportamento é o antigo):
+
+- `referencia` — 1 a 80 caracteres `[A-Za-z0-9_-]`. A mesma referência do mesmo cliente em 48 h não reenvia: devolve a resposta gravada com `repetida: true`. Se o primeiro envio ainda está em andamento, `409`. Se o envio falha, a reserva é apagada e a referência pode ser reutilizada. O registro fica em `data/clientes/<id>/envios.json` (0600, escrita atômica, só referência, `mensagem_id` e horário, nunca o conteúdo nem mídia). Se o serviço reiniciar com um envio sem resultado, a referência devolve `409 { erro, codigo: "resultado_desconhecido" }`: não há como saber se a mensagem saiu.
+- `midiaBase64`, `midiaMime`, `midiaNome` — anexo; com mídia, `texto` vira legenda opcional. (`imagemBase64` continua exigindo `texto`.)
+- `voz: true` — envia como nota de voz (`sendAudioAsVoice`); exige `midiaMime` `audio/ogg`, mídia e nenhum `texto`.
+- `responderA` — `mensagem_id` (formato serializado) da mensagem a citar.
+
+## Recuperação por data (`GET /v1/whatsapp/mensagens`)
+
+`?desde=<unix s>&limite=<1..200>` (`limite` padrão 200). Devolve `{ mensagens: [...] }` no formato v2 do webhook (com ou sem `WHATSAPP_ENTREGAR_TODAS`), das conversas com atividade desde `desde`, da mais antiga para a mais nova; passando de `limite`, vêm as mais antigas e quem consulta avança `desde`. Em cada conversa são lidas as últimas `limite` mensagens. `503` se o WhatsApp não estiver conectado.
 
 ## Webhook de mensagens recebidas
 
@@ -57,7 +73,17 @@ Cada integração pode cadastrar uma URL para ser avisada quando a sua sessão r
 
 - `PUT /v1/whatsapp/webhook` — body `{ "url": "https://..." }`. Devolve `{ configurado, url, segredo }`; o `segredo` aparece **só nesta resposta**, e cada PUT gera um novo.
 - `GET /v1/whatsapp/webhook` — `{ configurado, url }` (sem o segredo).
-- `DELETE /v1/whatsapp/webhook` — remove o webhook.
+- `DELETE /v1/whatsapp/webhook` — remove o webhook (e esvazia a fila persistente, se houver).
+
+### Eventos extras e fila persistente (`eventos_extra`)
+
+`PUT /v1/whatsapp/webhook` aceita `eventos_extra: true|false` (omitido, mantém o valor atual; a resposta e o `GET` trazem `eventos_extra`). Para o cliente com `eventos_extra: true`:
+
+- `mensagem_ack` — `dados: { mensagem_id, ack }`, `ack` de -1 (erro) a 4 (reproduzida), só das mensagens enviadas pelo número.
+- `conexao` — `dados: { status, erro }` a cada mudança de estado da conexão (`desconectado`, `conectando`, `aguardando_qr`, `conectado`).
+- Todos os eventos, inclusive `mensagem_recebida`, passam por uma fila persistente em `data/clientes/<id>/webhook-fila.json` (0600, escrita atômica): grava antes de entregar, entrega na ordem e um por vez, retoma no boot e mantém o mesmo `id` em todas as tentativas. Reenvio após 2 s, 10 s, 30 s, 2 min e depois a cada 10 min, por até 72 h. `4xx` (exceto 408 e 429) descarta o item e segue. Teto de 5000 itens: saem primeiro os `mensagem_ack`, depois os mais antigos. O `X-Webhook-Timestamp` assinado é o da tentativa; o `id` identifica a entrega para deduplicar.
+
+Clientes sem `eventos_extra` continuam com o reenvio em memória descrito abaixo.
 
 **Todas as mensagens (payload v2, opcional):** com `WHATSAPP_ENTREGAR_TODAS=true` o evento `mensagem_recebida` passa a incluir também as mensagens enviadas pelo número (celular ou API) e as de grupo, com os campos extras `versao: 2`, `direcao` (`recebida`/`enviada`), `grupo`, `participante`, `tem_midia`, `legenda`, `duracao_s` e `em` (ISO 8601 UTC). Os campos antigos (`mensagem_id`, `telefone`, `tipo`, `texto`, `recebido_em`) continuam; em grupo, `telefone` é o id do grupo. Padrão desligado: ligue só depois que o software cliente tratar `direcao`, senão uma mensagem enviada seria lida como recebida. Texto limitado a 4096 caracteres; status e listas de transmissão ficam de fora.
 
@@ -83,7 +109,7 @@ Cada entrega é um `POST` JSON:
 
 Headers: `X-Webhook-Id`, `X-Webhook-Evento`, `X-Webhook-Timestamp` (segundos Unix) e `X-Webhook-Assinatura: sha256=<hex>`, onde o hex é o HMAC-SHA256 de `"<timestamp>.<corpo bruto>"` com o `segredo`. O receptor deve recalcular a assinatura sobre o corpo bruto, comparar em tempo constante e recusar timestamps antigos (ex.: mais de 5 minutos).
 
-Responda `2xx` para confirmar. Em erro de rede, timeout (5 s), `408`, `429` ou `5xx`, a entrega é repetida após 2 s, 10 s e 30 s; outros `4xx` não são repetidos. Os reenvios ficam em memória — um reinício do serviço no meio deles perde o evento. O conteúdo das mensagens nunca vai para o log, só o resultado da entrega.
+Responda `2xx` para confirmar. Em erro de rede, timeout (5 s), `408`, `429` ou `5xx`, a entrega é repetida após 2 s, 10 s e 30 s; outros `4xx` não são repetidos. Os reenvios ficam em memória — um reinício do serviço no meio deles perde o evento (use `eventos_extra` para a fila persistente). O conteúdo das mensagens nunca vai para o log, só o resultado da entrega.
 
 ## Download de mídia
 

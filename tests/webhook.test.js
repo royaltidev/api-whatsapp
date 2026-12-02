@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
-const { validarUrlWebhook, assinar, entregarWebhook, enderecoInterno } = require('../lib/webhook');
+const { validarUrlWebhook, assinar, entregarWebhook, enderecoInterno, tentarEntrega } = require('../lib/webhook');
 const { extrairMensagemRecebida, extrairMensagem } = require('../lib/mensagem-recebida');
 
 function servidorReceptor(respostas) {
@@ -134,4 +134,42 @@ test('o formato v1 continua ignorando enviadas e grupos', async () => {
   const base = { id: { _serialized: 'x_2' }, timestamp: 1790000000, type: 'chat', body: 'oi' };
   assert.equal(await extrairMensagemRecebida({ ...base, from: '5577999990000@c.us', fromMe: true }, client), null);
   assert.equal(await extrairMensagemRecebida({ ...base, from: '1203630@g.us' }, client), null);
+});
+
+test('tentarEntrega faz uma tentativa só, com o id dado e o timestamp da tentativa', async () => {
+  const chamadas = [];
+  let relogio = 1_790_000_000_000;
+  const opcoes = {
+    permitirLocal: true,
+    agora: () => relogio,
+    fetchImpl: async (url, init) => { chamadas.push(init); return { status: 200 }; },
+  };
+  const evento = { id: 'id-fixo', evento: 'mensagem_ack', dados: { mensagem_id: 'x', ack: 3 } };
+  assert.deepEqual(await tentarEntrega({ url: 'http://127.0.0.1:1/x', segredo: 's' }, evento, opcoes), { ok: true });
+  relogio += 120_000;
+  await tentarEntrega({ url: 'http://127.0.0.1:1/x', segredo: 's' }, evento, opcoes);
+  assert.equal(chamadas.length, 2);
+  assert.equal(chamadas[0].headers['X-Webhook-Id'], 'id-fixo');
+  assert.equal(chamadas[1].headers['X-Webhook-Id'], 'id-fixo');
+  assert.equal(chamadas[0].headers['X-Webhook-Timestamp'], '1790000000');
+  assert.equal(chamadas[1].headers['X-Webhook-Timestamp'], '1790000120');
+  assert.equal(chamadas[0].body, JSON.stringify(evento));
+  assert.equal(chamadas[1].headers['X-Webhook-Assinatura'], `sha256=${assinar('s', '1790000120', chamadas[1].body)}`);
+});
+
+test('tentarEntrega classifica a resposta: 4xx definitivo, exceto 408 e 429', async () => {
+  const evento = { id: 'i', evento: 'conexao', dados: {} };
+  const com = (status) => tentarEntrega({ url: 'http://127.0.0.1:1/x', segredo: 's' }, evento, { permitirLocal: true, fetchImpl: async () => ({ status }) });
+  assert.deepEqual(await com(204), { ok: true });
+  for (const status of [500, 503, 408, 429]) {
+    const r = await com(status);
+    assert.equal(r.ok, false);
+    assert.equal(r.definitivo, false, String(status));
+    assert.equal(r.erro, `Webhook respondeu ${status}`);
+  }
+  for (const status of [400, 401, 404, 410]) assert.equal((await com(status)).definitivo, true, String(status));
+  const rede = await tentarEntrega({ url: 'http://127.0.0.1:1/x', segredo: 's' }, evento, { permitirLocal: true, fetchImpl: async () => { throw new Error('ECONNREFUSED'); } });
+  assert.deepEqual(rede, { ok: false, definitivo: false, erro: 'ECONNREFUSED' });
+  const interna = await tentarEntrega({ url: 'https://like.exemplo.com.br/x', segredo: 's' }, evento, { resolverDns: async () => [{ address: '10.0.0.1' }], fetchImpl: async () => ({ status: 200 }) });
+  assert.equal(interna.definitivo, true);
 });
